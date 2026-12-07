@@ -57,3 +57,44 @@ $$\sum_{d \in D} a_d = K$$
 - 精排诊断：`OOD_UNSUPPORTED_BOW_SPEC`、`OOD_FREE_ENERGY_EXCEEDED`、`EMPTY_VALID_CANDIDATES`
 - 打散与检修诊断：`DIVERSITY_RELAXED`、`MAINT_WINDOW_BLOCKED`、`OVERLAPPING_MAINT_WINDOWS_DETECTED`
 - 版本与评测诊断：`STALE_VERSION_CONFLICT`、`CACHE_INVALIDATED`、`EMPTY_CANDIDATE_POOL`、`NO_RELEVANT_LANES`、`ALL_NEGATIVE_POOL`
+
+## 5. 靶道确认、靶芯余量与高峰留余量（`lane_booking`）
+
+### 5.1 靶芯余额（`LaneButtBalance`）
+每条靶道维护一个靶芯（target butt core）整数余量账本：
+| 字段 | 含义 |
+|---|---|
+| `initial_capacity` | 初始靶芯容量，取种子 `butt_core_capacity`，缺省策略 `default_butt_capacity=6` |
+| `remaining_cores` | 当前剩余靶芯，每确认一单扣减 1，满足 `remaining_cores >= 0` |
+| `reserved_cores` | 持久化保留列（动态护栏不长期占用，恒为 0） |
+| `available_cores` | 扣减动态高峰护栏后的可用余量 `max(0, remaining - guard_reserve)` |
+
+回执 `LaneBookingReceipt.butt_balance` 必须写明扣减后的 `remaining_cores / reserved_cores / available_cores`。
+
+### 5.2 高磅客人与稀缺靶道
+- 高磅请求判定：`draw_weight_lbs >= high_draw_weight_lbs(=45)` 且弓种属于 `high_draw_bows(=compound)` 且 `target_distance_m >= high_draw_min_distance_m(=30)`。
+- 高磅可用靶道：`allowed_bows` 含 `compound` 且 `distance_m >= 30`（目录字段 `high_draw_capable`）。
+- 稀缺集合：当前候选池中高磅可用靶道数量 `0 < n <= scarce_pool_threshold(=1)` 时，这些靶道标记 `scarce=true`。稀缺性是候选池的客观属性，与当前请求者是否高磅无关——护栏为后续高磅客人而设。
+
+### 5.3 系统决定的高峰留余量护栏
+对每条候选靶道，动态护栏保留量：
+$$g_l = \begin{cases} \min(\text{peak\_reserve\_cores}, \text{remaining}_l), & \text{scarce}_l \land \neg\text{high\_draw}_{req} \land \text{is\_peak} \\ 0, & \text{其他} \end{cases}$$
+护栏后可用余量 $\text{guarded}_l = \text{remaining}_l - g_l$。当且仅当 $\text{guarded}_l \le 0$ 时该靶道对普通高峰请求置 `BUTT_MARGIN_GUARDED` 并重排到下一候选；高磅请求 $g_l=0$，可使用被护栏保护的靶芯。非高峰时段 $g_l=0$，护栏不生效。
+
+### 5.4 并发时段重叠互斥
+- 确认事务在 SQLite WAL `BEGIN IMMEDIATE` 内串行执行；已确认单占用时段 `[slot_start, slot_end)`。
+- 两预约时段半开重叠判定沿用 `start_a < end_b ∧ start_b < end_a`；重叠时同一靶道对后单标记 `OVERLAP_LOCKED`，仅确认一单。
+- 首尾相接 `[a,b)` 与 `[b,c)` 不重叠，可连续确认。
+
+### 5.5 跨高峰按靶芯余量重排
+- 以小时桶遍历预约区间，`is_peak = start.hour ∈ peak_hours_utc`；当区间内同时含高峰与非高峰小时（`0 < peak_hits < total_hours`）置 `spans_peak=true` 并记录 `CROSS_PEAK_MARGIN_RERANK`。
+- 跨高峰单在**可确认**候选内按 `(guarded_remaining_cores 降序, final_score 降序, lane_id 升序)` 重排；纯高峰/纯平峰单保持精排 `rank_pos` 次序。
+
+### 5.6 幂等重试
+- `order_id = "BK-" + SHA256("booking|" + request_id)[:12]`，`request_id` 在 `lane_booking_orders` 内唯一。
+- 同 `request_id` 重试在事务内命中既有单，直接回放原回执并置 `replayed=true`，**不重复扣减**靶芯、不改变余量。
+
+### 5.7 确认诊断与错误码
+- 诊断：`PEAK_MARGIN_RESERVED:{lane}:{n}`、`PEAK_MARGIN_HELD:{lane}`、`BUTT_MARGIN_EXHAUSTED:{lane}`、`LANE_OVERLAP_LOCKED:{lane}`、`CROSS_PEAK_MARGIN_RERANK`、`BUTT_BALANCE_MISSING:{lane}`。
+- 异常码：`LANE_SLOT_CONFLICT`（候选全部被重叠单锁定，HTTP 409）、`NO_BOOKABLE_LANE` / `BUTT_MARGIN_EXHAUSTED` / `BUTT_MARGIN_GUARDED`（HTTP 409）、`INVALID_BOOKING_REQUEST`（HTTP 400）、`EMPTY_CANDIDATE_POOL`。
+

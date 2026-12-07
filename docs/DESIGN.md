@@ -16,6 +16,7 @@
 | `range_policy_vault` | 靶距配额与检修策略换版/回滚（SQLite WAL `BEGIN IMMEDIATE` 乐观锁与缓存广播） | `CLI policy` / `POST /api/policy/publish` | `src/archery_range_rank/range_policy_vault/service.py` | `tests/test_range_policy_vault.py` |
 | `archery_rank_journal` | 终排与换靶拦截哈希链台账及原子 `os.replace` JSON 导出 | `GET /api/journal/entries` / `POST /api/journal/export` | `src/archery_range_rank/archery_rank_journal/service.py` | `tests/test_archery_rank_journal.py` |
 | `range_ranking_eval` | `NDCG@K`、MRR、熵多样性与配额偏差离线评测（含空池安全边界） | `CLI eval` / `POST /api/eval/probe` | `src/archery_range_rank/range_ranking_eval/service.py` | `tests/test_range_ranking_eval.py` |
+| `lane_booking` | 靶道确认、靶芯余量账本、高峰高磅留余量护栏、半开时段重叠互斥、跨高峰余量重排与幂等重试 | `CLI book` / `POST /api/lane/booking/confirm` / `GET /api/lane/booking/balances` | `src/archery_range_rank/lane_booking/service.py` | `tests/test_lane_booking.py`、`tests/test_lane_booking_e2e.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -28,12 +29,18 @@
 | 换靶检修与预约时段边界首尾相接 | 闭区间误判导致刚结束检修的靶道（如 `[09:00, 10:00)` 与 `[10:00, 11:00)`）被错误拦截 | 全部时段统一折算为 UTC 并采用严格半开区间 `[maint_start, maint_end)` 重叠判定（`a < d and c < b`） | `src/archery_range_rank/target_maint_rerank/service.py` | `tests/test_target_maint_rerank.py::TestTargetMaintRerank::test_strict_half_open_maintenance_window_boundary` |
 | 并发策略换版与陈旧版本写入竞争 | 后发陈旧请求无条件覆盖当前生效靶距配额或检修策略 | 在 SQLite WAL `BEGIN IMMEDIATE` 事务内校验 `expected_version == active_version`，不匹配即拒绝对账 | `src/archery_range_rank/range_policy_vault/service.py` | `tests/test_range_policy_vault.py::TestRangePolicyVault::test_wal_optimistic_lock_rejects_stale_commit` |
 | 策略换版或回滚后下游继续命中旧缓存 | `lane_match_ranker`、`target_maint_rerank` 与 `archery_rank_journal` 仍返回旧策略计算结果 | 每次激活版本号与 `config_hash` 变更时，由策略仓库主动向三个下游模块广播失效并核验缓存清理计数 | `src/archery_range_rank/range_policy_vault/service.py` | `tests/test_end_to_end.py::TestEndToEndArcheryPipeline::test_policy_change_broadcast_invalidates_downstream_caches` |
+| 高峰时眼前订单抢占后续高磅客人唯一可用靶道 | 先到的普通订单耗尽稀缺靶道靶芯，挤掉后续高磅复合弓长距订单 | 候选池高磅可用靶道稀缺（数量 ≤ `scarce_pool_threshold`）时，普通高峰请求对该靶道动态保留 `peak_reserve_cores` 个靶芯（`BUTT_MARGIN_GUARDED`），系统自动改派其他候选；高磅请求不受护栏限制，由系统而非调用方决定何时留余量 | `src/archery_range_rank/lane_booking/service.py` | `tests/test_lane_booking.py::TestLaneBookingService::test_peak_reserve_holds_scarce_lane_for_later_high_draw_archer` |
+| 并发预约时段重叠时同一靶道被重复确认 | 多线程同时下单导致一靶道两单、靶芯超扣 | 全流程在单条 `BEGIN IMMEDIATE` 事务内完成重叠锁定判定、余量校验、扣减与插单，SQLite 写锁串行化；重叠候选标记 `OVERLAP_LOCKED`，同靶道重叠时段仅确认一单 | `src/archery_range_rank/lane_booking/service.py` | `tests/test_lane_booking.py::TestLaneBookingService::test_concurrent_overlapping_bookings_confirm_only_one_per_lane` |
+| 预约从平峰跨进高峰仍按平峰分数选道 | 跨高峰单优先选走高损耗/低余量靶道，高峰时段无芯可用 | 检测区间内高峰/非高峰小时桶混合（`spans_peak`），对可确认候选按护栏后余量降序、分数降序、靶道 ID 升序重排并记录 `CROSS_PEAK_MARGIN_RERANK` | `src/archery_range_rank/lane_booking/service.py` | `tests/test_lane_booking.py::TestLaneBookingService::test_cross_peak_slot_reranks_candidates_by_butt_margin` |
+| 已确认单超时重试导致靶芯重复扣减 | 网络重试生成第二张单，余量被多次扣减 | `request_id` 唯一约束与确定性 `order_id` 派生，事务内先查既有单，命中即回放原回执（`replayed=true`），不再扣减 | `src/archery_range_rank/lane_booking/service.py` | `tests/test_lane_booking.py::TestLaneBookingService::test_retry_returns_original_receipt_without_double_deduction` |
 
 ## 4. 核心一致性与工程不变式
 - **配额守恒与不连屏规则**：在候选充足条件下，各靶距分配配额之和恒等于目标展示位 `top_k`，且滑动窗口内相同靶距或相同弓种受控打散；候选不足时保留确定性降级原因码。
 - **版本单调与缓存对齐**：策略版本号严格单调递增，所有下游精排、重排与台账缓存条目必须携带与当前生效策略一致的 `config_hash`，跨版本命中率为零。
 - **批不变性与数值稳定性**：单条请求得分与任意混长填充批推理得分绝对误差低于 `1e-6`，极端 Logits 相对高精度 `Decimal` 基线误差低于 `1e-6`。
 - **台账哈希链与原子落盘**：每条决策台账通过 `prev_entry_hash` 链接并支持全链校验，JSON 导出通过同目录临时文件落盘后调用 `os.replace` 原子替换。
+- **靶芯余量守恒与重叠互斥**：每确认一单对应靶道 `remaining_cores` 恰好扣减 1 且永不为负；同一靶道半开重叠时段至多一张确认单；幂等重试零额外扣减。
+- **留余量护栏可判定**：高峰护栏只在“稀缺高磅靶道 + 普通请求 + 触及高峰小时”三条件同时成立时生效，高磅客人始终可用被保护靶芯，护栏判定纯函数化、可复现。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线运行，不依赖外部数据库服务、消息中间件或模型权重仓库。

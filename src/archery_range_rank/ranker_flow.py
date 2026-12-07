@@ -10,6 +10,12 @@ from archery_range_rank.archer_pref_prep import ArcherPrefPrepService, RawArcher
 from archery_range_rank.archery_rank_journal import ArcheryRankJournalService, JournalExportSummary
 from archery_range_rank.bow_welford_norm import BowWelfordNormService, LaneTelemetry
 from archery_range_rank.distance_div_mix import DistanceDivMixService, DiversificationConfig
+from archery_range_rank.lane_booking import (
+    BookingPolicy,
+    LaneBookingReceipt,
+    LaneBookingService,
+    LaneCatalogEntry,
+)
 from archery_range_rank.lane_match_ranker import (
     BatchLaneSlot,
     LaneMatchRankerService,
@@ -68,7 +74,51 @@ class ArcheryRankingPipeline:
         self.lanes: list[LaneTelemetry] = []
         self.maint_windows: list[MaintenanceWindow] = []
         self.butt_replaced_by_lane: dict[str, str] = {}
+        self.butt_capacity_by_lane: dict[str, int] = {}
         self.load_lane_catalog(seed_data)
+
+        self.booking_service = LaneBookingService(
+            self.db,
+            catalog=self._build_lane_catalog(),
+            policy=self._build_booking_policy(self.policy_vault.get_active_edition()),
+            butt_capacity_by_lane=self.butt_capacity_by_lane,
+        )
+        self.booking_service.seed_balances()
+
+    def _build_lane_catalog(self) -> list[LaneCatalogEntry]:
+        """Build static lane catalog with high-pound capability flags for scarcity evaluation."""
+        catalog: list[LaneCatalogEntry] = []
+        for lane in self.lanes:
+            high_draw_capable = (
+                "compound" in lane.allowed_bows and lane.distance_m >= 30
+            )
+            catalog.append(
+                LaneCatalogEntry(
+                    lane_id=lane.lane_id,
+                    distance_m=lane.distance_m,
+                    allowed_bows=lane.allowed_bows,
+                    high_draw_capable=high_draw_capable,
+                )
+            )
+        return catalog
+
+    def _build_booking_policy(self, edition: PolicyEdition) -> BookingPolicy:
+        """Derive booking reserve-guard policy from the active range policy edition."""
+        payload = edition.payload
+        return BookingPolicy(
+            config_hash=edition.config_hash,
+            peak_hours_utc=tuple(
+                int(h) for h in payload.get("peak_hours_utc", (10, 11, 12, 13, 18, 19, 20))
+            ),
+            high_draw_weight_lbs=float(payload.get("high_draw_weight_lbs", 45.0)),
+            peak_reserve_cores=int(payload.get("peak_reserve_cores", 1)),
+            scarce_pool_threshold=int(payload.get("scarce_pool_threshold", 1)),
+            default_butt_capacity=int(payload.get("default_butt_capacity", 6)),
+            high_draw_bows=tuple(
+                str(b) for b in payload.get("high_draw_bows", ("compound",))
+            ),
+            high_draw_min_distance_m=int(payload.get("high_draw_min_distance_m", 30)),
+        )
 
     def load_lane_catalog(self, seed_data: dict[str, Any]) -> None:
         """Load lane telemetry and maintenance windows and fit frozen Welford profile."""
@@ -76,6 +126,10 @@ class ArcheryRankingPipeline:
         self.lanes = [LaneTelemetry.from_dict(item) for item in raw_lanes]
         self.butt_replaced_by_lane = {
             item["lane_id"]: str(item.get("butt_replaced_at_utc", ""))
+            for item in raw_lanes
+        }
+        self.butt_capacity_by_lane = {
+            str(item["lane_id"]): int(item.get("butt_core_capacity", 6))
             for item in raw_lanes
         }
         windows: list[MaintenanceWindow] = []
@@ -225,7 +279,11 @@ class ArcheryRankingPipeline:
         note: str = "Policy update",
     ) -> tuple[PolicyEdition, InvalidationBroadcastReceipt]:
         """Publish new policy edition and invalidate downstream caches."""
-        return self.policy_vault.publish_policy(new_payload, expected_version, author=author, note=note)
+        edition, receipt = self.policy_vault.publish_policy(
+            new_payload, expected_version, author=author, note=note
+        )
+        self.booking_service.apply_policy(self._build_booking_policy(edition))
+        return edition, receipt
 
     def rollback_policy(
         self,
@@ -235,7 +293,81 @@ class ArcheryRankingPipeline:
         note: str = "Policy rollback",
     ) -> tuple[PolicyEdition, InvalidationBroadcastReceipt]:
         """Roll back policy edition and invalidate downstream caches."""
-        return self.policy_vault.rollback_policy(target_version, expected_version, author=author, note=note)
+        edition, receipt = self.policy_vault.rollback_policy(
+            target_version, expected_version, author=author, note=note
+        )
+        self.booking_service.apply_policy(self._build_booking_policy(edition))
+        return edition, receipt
+
+    def confirm_lane_booking(
+        self,
+        raw_request: RawArcherRequest | dict[str, Any],
+        *,
+        extra_windows: Sequence[MaintenanceWindow] = (),
+        use_cache: bool = True,
+    ) -> LaneBookingReceipt:
+        """Rank candidates for a request, then confirm one lane and return a margin receipt.
+
+        Retries carrying the same request_id replay the original receipt without any
+        further target-butt deduction.
+        """
+        ranking = self.rank_request(
+            raw_request,
+            extra_windows=extra_windows,
+            use_cache=use_cache,
+        )
+        sanitized = self.pref_service.prepare(raw_request)
+        rerank_res = self._rehydrate_rerank_result(ranking, sanitized.request_id)
+        return self.booking_service.confirm_booking(sanitized, rerank_res)
+
+    def _rehydrate_rerank_result(
+        self,
+        ranking: dict[str, Any],
+        request_id: str,
+    ) -> "MaintRerankResult":
+        """Rebuild a typed MaintRerankResult from a serialized pipeline ranking response."""
+        from archery_range_rank.target_maint_rerank.contracts import (
+            BlockedMaintenanceLane,
+            MaintRerankResult,
+            RerankedLaneItem,
+        )
+
+        rerank_payload = ranking["maintenance_rerank"]
+        available = tuple(
+            RerankedLaneItem(
+                final_rank=int(item["final_rank"]),
+                lane_id=str(item["lane_id"]),
+                distance_m=int(item["distance_m"]),
+                bow_type=str(item["bow_type"]),
+                base_prob=float(item["base_prob"]),
+                freshness_factor=float(item["freshness_factor"]),
+                peak_boost=float(item["peak_boost"]),
+                final_score=float(item["final_score"]),
+            )
+            for item in rerank_payload["available_lanes"]
+        )
+        blocked = tuple(
+            BlockedMaintenanceLane(
+                lane_id=str(item["lane_id"]),
+                window_id=str(item["window_id"]),
+                window_start_utc=str(item["window_start_utc"]),
+                window_end_utc=str(item["window_end_utc"]),
+                reason=str(item["reason"]),
+            )
+            for item in rerank_payload["blocked_lanes"]
+        )
+        return MaintRerankResult(
+            request_id=request_id,
+            config_hash=str(ranking["config_hash"]),
+            slot_start_utc=str(rerank_payload["slot_start_utc"]),
+            slot_end_utc=str(rerank_payload["slot_end_utc"]),
+            is_peak_slot=bool(rerank_payload["is_peak_slot"]),
+            available_lanes=available,
+            blocked_lanes=blocked,
+            window_overlaps_detected=tuple(rerank_payload.get("window_overlaps_detected", ())),
+            cache_hit=bool(rerank_payload.get("cache_hit", False)),
+            diagnostics=tuple(rerank_payload.get("diagnostics", ())),
+        )
 
     def export_journal(self, target_path: str | Path) -> JournalExportSummary:
         """Atomically export journal entries to JSON file."""

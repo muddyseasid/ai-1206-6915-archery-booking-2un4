@@ -10,6 +10,7 @@ import sys
 from typing import Sequence
 
 from archery_range_rank.http_server import run_http_server
+from archery_range_rank.lane_booking import LaneBookingError
 from archery_range_rank.range_policy_vault import StalePolicyVersionError
 from archery_range_rank.ranker_flow import ArcheryRankingPipeline
 
@@ -63,6 +64,17 @@ def build_parser() -> argparse.ArgumentParser:
     rank_p.add_argument("--slot-start", default="2026-12-06T11:00:00Z")
     rank_p.add_argument("--slot-end", default="2026-12-06T12:00:00Z")
     rank_p.add_argument("--top-k", type=int, default=6)
+
+    book_p = sub.add_parser("book", help="Confirm one lane and return the target-butt margin receipt")
+    book_p.add_argument("--request-file", help="Path to request JSON file")
+    book_p.add_argument("--archer-id", default="ARCH-CLI-BOOK")
+    book_p.add_argument("--request-id", default=None)
+    book_p.add_argument("--bow", default="recurve")
+    book_p.add_argument("--distance", default="18m")
+    book_p.add_argument("--draw-weight", default="34")
+    book_p.add_argument("--slot-start", default="2026-12-06T11:00:00Z")
+    book_p.add_argument("--slot-end", default="2026-12-06T12:00:00Z")
+    book_p.add_argument("--top-k", type=int, default=6)
 
     policy_p = sub.add_parser("policy", help="Inspect, publish, or roll back policy editions")
     policy_sub = policy_p.add_subparsers(dest="policy_action", required=True)
@@ -123,6 +135,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         out = pipeline.rank_request(req_data)
         print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "book":
+        if args.request_file:
+            req_data = json.loads(Path(args.request_file).read_text(encoding="utf-8"))
+        else:
+            req_data = {
+                "archer_id": args.archer_id,
+                "bow_type": args.bow,
+                "target_distance_m": args.distance,
+                "draw_weight_lbs": args.draw_weight,
+                "preferred_slot_start": args.slot_start,
+                "preferred_slot_end": args.slot_end,
+                "top_k": args.top_k,
+            }
+            if args.request_id:
+                req_data["request_id"] = args.request_id
+        try:
+            receipt = pipeline.confirm_lane_booking(req_data)
+        except LaneBookingError as exc:
+            print(json.dumps({"error": str(exc), "code": exc.code}, ensure_ascii=False), file=sys.stderr)
+            return 3
+        print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "policy":

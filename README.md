@@ -33,6 +33,7 @@
 │   ├── range_policy_vault/     # 策略换版/回滚乐观锁与 config_hash 广播失效
 │   ├── archery_rank_journal/   # 终排重排台账、哈希链与原子 JSON 导出
 │   ├── range_ranking_eval/     # NDCG@K 与分布偏差离线评测探针
+│   ├── lane_booking/           # 靶道确认、靶芯余量账本、高峰高磅留余量护栏与幂等重试
 │   ├── wal_store.py            # SQLite WAL 连接与事务辅助层
 │   ├── ranker_flow.py          # 端到端精排重排编排管线
 │   ├── http_server.py          # 标准库 ThreadingHTTPServer JSON API
@@ -57,9 +58,19 @@ PYTHONPATH=src python3 -m archery_range_rank.cli demo
 # 运行脏输入、零方差特征、异常弓种与边界换靶窗口退化验证
 PYTHONPATH=src python3 -m archery_range_rank.cli degraded
 
+# 为客人确认一条靶道，回执含扣减后的靶芯余量；同 request_id 重试幂等不重复扣减
+PYTHONPATH=src python3 -m archery_range_rank.cli book \
+  --request-id REQ-001 --bow compound --distance 50m --draw-weight 58 \
+  --slot-start 2026-12-06T08:00:00Z --slot-end 2026-12-06T09:00:00Z
+
 # 启动 HTTP API 服务（默认监听 0.0.0.0:8000）
 PYTHONPATH=src python3 -m archery_range_rank.cli serve --host 0.0.0.0 --port 8000
 ```
+
+靶道确认相关 HTTP 接口：
+
+- `POST /api/lane/booking/confirm`：复用精排/检修重排候选，确认一条靶道并返回靶芯余量回执。系统在稀缺高磅靶道的高峰时段自动留余量（`PEAK_MARGIN_RESERVED`），重叠时段同靶道仅确认一单（冲突返回 409），跨高峰单按靶芯余量重排（`CROSS_PEAK_MARGIN_RERANK`），重试回放原回执（`replayed=true`）。
+- `GET /api/lane/booking/balances`：查看各靶道靶芯初始容量、剩余余量与高峰保留余量。
 
 ### 3. Docker Compose 启动与健康检查
 

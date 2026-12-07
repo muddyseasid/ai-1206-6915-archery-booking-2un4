@@ -9,6 +9,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from archery_range_rank.bow_welford_norm import LaneTelemetry
+from archery_range_rank.lane_booking import (
+    InvalidBookingRequestError,
+    LaneSlotConflictError,
+    NoBookableLaneError,
+)
 from archery_range_rank.range_policy_vault import StalePolicyVersionError
 from archery_range_rank.ranker_flow import ArcheryRankingPipeline
 
@@ -19,6 +24,8 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/features/normalize", "description": "Welford normalization over lane telemetry"},
     {"method": "POST", "path": "/api/rank/lanes", "description": "Full ranking, diversification, maintenance filter, and journal"},
     {"method": "POST", "path": "/api/rank/batch", "description": "Batch-invariant candidate scoring with dynamic padding"},
+    {"method": "POST", "path": "/api/lane/booking/confirm", "description": "Confirm one lane with target-butt margin receipt and peak reserve guard"},
+    {"method": "GET", "path": "/api/lane/booking/balances", "description": "Inspect target-butt core balances and reserved peak margin"},
     {"method": "GET", "path": "/api/policy/active", "description": "Inspect active policy edition"},
     {"method": "POST", "path": "/api/policy/publish", "description": "Publish new policy edition with optimistic lock"},
     {"method": "POST", "path": "/api/policy/rollback", "description": "Roll back policy edition and invalidate caches"},
@@ -112,6 +119,11 @@ class ArcheryRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/lane/booking/balances":
+                balances = [b.to_dict() for b in pipeline.booking_service.list_balances()]
+                self._send_json(HTTPStatus.OK, {"balances": balances})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -162,6 +174,14 @@ class ArcheryRequestHandler(BaseHTTPRequestHandler):
                     return
                 results = pipeline.rank_batch_invariant(reqs, pad_to_slots=pad_to)
                 self._send_json(HTTPStatus.OK, {"results": results})
+                return
+
+            if path == "/api/lane/booking/confirm":
+                receipt = pipeline.confirm_lane_booking(
+                    body,
+                    use_cache=bool(body.get("use_cache", True)),
+                )
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
                 return
 
             if path == "/api/policy/publish":
@@ -219,6 +239,21 @@ class ArcheryRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+        except LaneSlotConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": str(exc), "code": exc.code},
+            )
+        except NoBookableLaneError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": str(exc), "code": exc.code},
+            )
+        except InvalidBookingRequestError as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": str(exc), "code": exc.code},
+            )
         except StalePolicyVersionError as exc:
             self._send_json(
                 HTTPStatus.CONFLICT,

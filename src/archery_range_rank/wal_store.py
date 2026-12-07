@@ -95,6 +95,45 @@ class WalDatabase:
                     payload_json TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS lane_butt_balances (
+                    lane_id TEXT PRIMARY KEY,
+                    distance_m INTEGER NOT NULL,
+                    initial_capacity INTEGER NOT NULL,
+                    remaining_cores INTEGER NOT NULL,
+                    reserved_cores INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    CHECK (remaining_cores >= 0),
+                    CHECK (reserved_cores >= 0),
+                    CHECK (reserved_cores <= initial_capacity)
+                );
+
+                CREATE TABLE IF NOT EXISTS lane_booking_orders (
+                    order_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    archer_id TEXT NOT NULL,
+                    lane_id TEXT NOT NULL,
+                    bow_type TEXT NOT NULL,
+                    draw_weight_lbs REAL NOT NULL,
+                    distance_m INTEGER NOT NULL,
+                    slot_start_utc TEXT NOT NULL,
+                    slot_end_utc TEXT NOT NULL,
+                    is_peak_slot INTEGER NOT NULL,
+                    spans_peak INTEGER NOT NULL,
+                    is_high_draw INTEGER NOT NULL DEFAULT 0,
+                    cores_deducted INTEGER NOT NULL,
+                    remaining_after INTEGER NOT NULL,
+                    reserved_after INTEGER NOT NULL DEFAULT 0,
+                    available_after INTEGER NOT NULL DEFAULT 0,
+                    config_hash TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    diagnostics_json TEXT NOT NULL,
+                    candidates_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_utc TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_lane_booking_lane_slot
+                    ON lane_booking_orders (lane_id, slot_start_utc, slot_end_utc);
                 """
             )
         finally:
